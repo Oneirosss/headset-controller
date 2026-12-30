@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from typing import List
 
-from PyQt5.QtCore import QPointF, Qt, pyqtSignal
+from PyQt5.QtCore import QPointF, QRect, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QBrush, QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen
 from PyQt5.QtWidgets import (
     QHBoxLayout,
@@ -15,18 +15,99 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from ..spectrum import SILENCE_DB
 from ..state import EQ_LABELS
 
 
 class EQCurveCanvas(QWidget):
-    """Smooth frequency-response visualizer painted with QPainter."""
+    """Smooth frequency-response visualizer painted with QPainter, over the live spectrum of the music."""
+
+    FRAME_MS = 33  # 30 frames per second
+    RANGE_DB = 45.0  # from the bottom of the graph to the loudest recent band
+    QUIETEST_TOP_DB = -65.0  # never zoom in further than this: silence must look like silence
+    FALL_DB = 1.3  # per frame: bars jump up at once and come down smoothly (about 40 dB/s)
+    CAP_FALL_DB = 0.6
+    ZOOM_FALL_DB = 0.08  # the vertical scale follows the volume slowly, so quiet passages still look quiet
+
+    on_screen = pyqtSignal(bool)  # so that nobody listens to the sound while the graph is out of sight
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._gains: List[float] = [0.0] * 10
         self._enabled: bool = True
         self.setMinimumHeight(115)
-        self.setMaximumHeight(135)
+        self.setMaximumHeight(420)
+
+        self._incoming: List[float] = []  # loudest reading of each band since the last frame
+        self._bars: List[float] = []
+        self._caps: List[float] = []
+        self._top = self.QUIETEST_TOP_DB
+        self._frames = QTimer(self)
+        self._frames.setInterval(self.FRAME_MS)
+        self._frames.timeout.connect(self._next_frame)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self.on_screen.emit(True)
+
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        self.on_screen.emit(False)
+
+    # ---- live spectrum ----
+    def add_levels(self, levels: List[float]) -> None:
+        if not self._bars and max(levels) <= self.QUIETEST_TOP_DB - self.RANGE_DB:
+            return  # still silent: nothing to draw
+        self._incoming = [max(a, b) for a, b in zip(self._incoming, levels)] if self._incoming else levels
+        if not self._frames.isActive():
+            self._frames.start()
+
+    def clear_levels(self) -> None:
+        self._frames.stop()
+        self._incoming, self._bars, self._caps = [], [], []
+        self._top = self.QUIETEST_TOP_DB
+        self.update()
+
+    def _next_frame(self) -> None:
+        levels, self._incoming = self._incoming, []
+        if not self._bars:
+            self._bars = [SILENCE_DB] * len(levels)
+            self._caps = list(self._bars)
+        levels = levels or [SILENCE_DB] * len(self._bars)  # nothing playing: let the bars fall
+        self._bars = [max(new, old - self.FALL_DB) for new, old in zip(levels, self._bars)]
+        self._caps = [max(bar, cap - self.CAP_FALL_DB) for bar, cap in zip(self._bars, self._caps)]
+        self._top = max(max(self._bars), self._top - self.ZOOM_FALL_DB, self.QUIETEST_TOP_DB)
+        if max(self._caps) <= self._top - self.RANGE_DB:
+            self.clear_levels()  # everything is down: stop redrawing until sound comes back
+        self.update()
+
+    def _paint_spectrum(self, p: QPainter, area: QRect) -> None:
+        if not self._bars:
+            return
+        step = area.width() / len(self._bars)
+        width = max(1, int(step * 0.68))
+        top = self._top + 3.0  # a little air above the loudest bar
+
+        def height(db: float) -> int:
+            return round(area.height() * min(1.0, max(0.0, 1.0 + (db - top) / self.RANGE_DB)))
+
+        # Whole pixels without smoothing: several times lighter than drawing the bars as smooth shapes
+        p.save()
+        p.setRenderHint(QPainter.Antialiasing, False)
+        grad = QLinearGradient(0, area.top(), 0, area.bottom())
+        grad.setColorAt(0.0, QColor("#955FC4"))
+        grad.setColorAt(1.0, QColor("#232653"))
+        brush = QBrush(grad)
+        cap_color = QColor("#7C6C97")
+        floor = area.top() + area.height()
+        for i, (bar, cap) in enumerate(zip(self._bars, self._caps)):
+            x = area.left() + round(i * step + (step - width) / 2.0)
+            bar_h, cap_h = height(bar), height(cap)
+            if bar_h > 0:
+                p.fillRect(x, floor - bar_h, width, bar_h, brush)
+            if cap_h > 1:
+                p.fillRect(x, floor - cap_h - 2, width, 2, cap_color)
+        p.restore()
 
     def set_curve(self, gains: List[float], enabled: bool = True) -> None:
         self._gains = list(gains)
@@ -47,6 +128,8 @@ class EQCurveCanvas(QWidget):
         h = inner.height()
         if w <= 10 or h <= 10:
             return
+
+        self._paint_spectrum(p, inner)
 
         # Horizontal dB gridlines (-12, -6, 0, +6, +12)
         font = QFont("Noto Sans", 8)
@@ -103,6 +186,7 @@ class EQCurveCanvas(QWidget):
         # Curve stroke
         line_col = QColor("#38BDF8") if self._enabled else QColor("#64748B")
         p.setPen(QPen(line_col, 2.5))
+        p.setBrush(Qt.NoBrush)  # otherwise the area under the curve is painted over
         p.drawPath(path)
 
         # Glowing control dots
@@ -130,7 +214,7 @@ class Equalizer10BandWidget(QWidget):
         layout.setSpacing(10)
 
         self.canvas = EQCurveCanvas()
-        layout.addWidget(self.canvas)
+        layout.addWidget(self.canvas, 1)
 
         sliders_row = QHBoxLayout()
         sliders_row.setSpacing(6)

@@ -27,7 +27,11 @@ EQ_PRESETS: Dict[str, List[float]] = {
 # EQ presets that also switch the room effect off while they are selected
 DRY_EQ_PRESETS = {"Música Clara"}
 
-STUDIO_QUANTUM = 256  # 5.3 ms at 48 kHz: low delay for playing along while recording
+# Starting correction for the headset until the ear test is done: nobody has published a measurement of it. Median of
+# what ten measured closed gaming headsets need to reach the reference curve of studio headphones (same ten bands).
+# All ten have too much around 125 Hz and nearly all too little around 4 kHz, which is what sounds muffled. Above
+# 6 kHz those measurements are unreliable, so the cut found there was halved at 8 kHz and dropped at 16 kHz.
+HEADSET_ESTIMATE: List[float] = [2.0, 0.5, -3.0, -1.5, 2.0, 0.0, 1.0, 3.0, -1.5, 0.0]
 
 # Dragonfly Early Reflections programs (0..7)
 # "surround71" (optional): switches the 8-channel 7.1 mode on/off; presets without it keep the user's choice
@@ -121,7 +125,7 @@ BUFFER_PRESETS: List[tuple[int, str]] = [
     (256, "256 samples (~5,3 ms — Jogos / Ultra Baixa Latência)"),
     (512, "512 samples (~10,7 ms — Balanceado / Discord)"),
     (1024, "1024 samples (~21,3 ms — Padrão Estável)"),
-    (2048, "2048 samples (~42,7 ms — Estúdio / Ardour Sem Travar)"),
+    (2048, "2048 samples (~42,7 ms — Máxima Estabilidade)"),
 ]
 
 
@@ -139,9 +143,11 @@ class AppSettings:
     preamp_db: float = 0.0
     room_paused_by_eq: bool = False  # the room was on when a DRY_EQ_PRESETS preset switched it off
 
-    # Studio mode: neutral sound and short buffer for recording. studio_restore holds what to give back on leaving
-    studio_enabled: bool = False
-    studio_restore: Dict[str, object] = field(default_factory=dict)
+    # Studio headphone sound: corrects the headset itself, below the EQ. pro_restore holds what to give back on leaving
+    pro_headset_enabled: bool = False
+    pro_headset_gains: List[float] = field(default_factory=lambda: list(HEADSET_ESTIMATE))
+    pro_headset_measured: bool = False  # True once the gains come from the user's own ear test
+    pro_restore: Dict[str, bool] = field(default_factory=dict)
 
     # Spatial 7.1
     spatial_preset: str = "Desligado"
@@ -176,7 +182,7 @@ class AppSettings:
     mic_monitor_treated: bool = False  # True: after the voice chain, whose +33 ms sound like an echo of yourself
     mic_monitor_volume: int = 100  # 0..150 %
 
-    # Stability & Ardour
+    # Stability
     buffer_quantum: int = 1024
     buffer_applied: bool = False  # True once the user clicks "Aplicar Buffer": re-applied on every start
     auto_fix_headset_profile: bool = True
@@ -196,40 +202,33 @@ class AppSettings:
             self._want_room(True)
 
     def _room_wanted(self) -> bool:
-        return bool(self.studio_restore.get("spatial_enabled", self.spatial_enabled))
+        return bool(self.pro_restore.get("spatial_enabled", self.spatial_enabled))
 
     def _want_room(self, on: bool) -> None:
-        if "spatial_enabled" in self.studio_restore:  # studio mode keeps it off for now
-            self.studio_restore["spatial_enabled"] = on
+        if "spatial_enabled" in self.pro_restore:  # the studio headphone sound keeps it off for now
+            self.pro_restore["spatial_enabled"] = on
         else:
             self.spatial_enabled = on
 
     def keep_user_choice(self, key: str) -> None:
         """The user changed this by hand: no preset or mode may undo it later."""
-        self.studio_restore.pop(key, None)
+        self.pro_restore.pop(key, None)
         if key == "spatial_enabled":
             self.room_paused_by_eq = False
 
-    # ---- studio mode ----
-    def enter_studio(self, force_quantum: int, mic_volume: int) -> None:
-        if self.studio_enabled:
+    # ---- studio headphone sound ----
+    def set_pro_headset(self, on: bool) -> None:
+        """Nothing but the correction while it is on: EQ, room and 7.1 pause and come back afterwards."""
+        if on == self.pro_headset_enabled:
             return
-        self.studio_restore = {
-            "eq_enabled": self.eq_enabled,
-            "spatial_enabled": self.spatial_enabled,
-            "force_quantum": int(force_quantum),
-            "mic_volume": int(mic_volume),
-        }
-        self.studio_enabled = True
-        self.eq_enabled = self.spatial_enabled = False
-
-    def leave_studio(self) -> Dict[str, object]:
-        """Give the sound settings back; returns what the engine still has to restore (buffer, mic gain)."""
-        back, self.studio_restore = self.studio_restore, {}
-        self.studio_enabled = False
-        self.eq_enabled = bool(back.pop("eq_enabled", self.eq_enabled))
-        self.spatial_enabled = bool(back.pop("spatial_enabled", self.spatial_enabled))
-        return back
+        self.pro_headset_enabled = on
+        if on:
+            self.pro_restore = {k: getattr(self, k) for k in ("dsp_enabled", "eq_enabled", "spatial_enabled")}
+            self.dsp_enabled, self.eq_enabled, self.spatial_enabled = True, False, False
+        else:
+            back, self.pro_restore = self.pro_restore, {}
+            for key, value in back.items():
+                setattr(self, key, bool(value))
 
     def save(self) -> None:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -250,8 +249,10 @@ class AppSettings:
                     setattr(obj, k, v)
             if not isinstance(obj.eq_gains, list) or len(obj.eq_gains) != 10:
                 obj.eq_gains = [0.0] * 10
-            if not isinstance(obj.studio_restore, dict):
-                obj.studio_restore = {}
+            if not isinstance(obj.pro_headset_gains, list) or len(obj.pro_headset_gains) != 10:
+                obj.pro_headset_gains, obj.pro_headset_measured = list(HEADSET_ESTIMATE), False
+            if not isinstance(obj.pro_restore, dict):
+                obj.pro_restore = {}
             return obj
         except Exception:
             return cls()

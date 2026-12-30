@@ -29,16 +29,16 @@ from PyQt5.QtWidgets import (
 )
 
 from ..hardware_info import AudioDeviceDriverInfo, scan_audio_drivers
-from ..pipewire_engine import LiveDiagnostics, PipeWireEngine
+from ..pipewire_engine import HEADSET_SINK_NAME, LiveDiagnostics, PipeWireEngine
+from ..spectrum import SpectrumReader
 from ..state import (
     AppSettings,
     BUFFER_PRESETS,
     EQ_PRESETS,
     SPATIAL_PRESETS,
-    STUDIO_QUANTUM,
 )
 from .eq_widget import Equalizer10BandWidget, SpatialRadarWidget
-from .studio_panel import StudioPanel
+from .headphone_panel import HeadphonePanel
 from .theme import DARK_QSS
 from .voice_panel import VoicePanel
 
@@ -79,6 +79,7 @@ class HeadsetMainWindow(QMainWindow):
         self._workers: List[WorkerThread] = []
         self._block_ui = False
         self._last_driver_report = ""
+        self._spectrum: Optional[SpectrumReader] = None
 
         self.setWindowTitle("Headset Controller — Áudio, EQ, 7.1 & Fifine K658")
         self.setMinimumSize(980, 680)
@@ -172,7 +173,7 @@ class HeadsetMainWindow(QMainWindow):
             ("🌐  Espacial / Surround 7.1", 1),
             ("🎙️  Microfone && Driver", 2),
             ("🛡️  Anti-Travamento", 3),
-            ("🎼  Estúdio / Gravação", 4),
+            ("🎧  Fone Profissional", 4),
         ]
         for text, idx in nav_items:
             btn = QPushButton(text)
@@ -211,11 +212,9 @@ class HeadsetMainWindow(QMainWindow):
         self.pages.addWidget(self._build_page_spatial())
         self.pages.addWidget(self._build_page_mic_driver())
         self.pages.addWidget(self._build_page_stability())
-        self.studio_panel = StudioPanel(self.settings, self.engine, self._run_async, self._log)
-        self.studio_panel.studio_changed.connect(self._on_studio_changed)
-        self.studio_panel.gain_changed.connect(self.sl_mic_vol.setValue)
-        self.sl_mic_vol.valueChanged.connect(self.studio_panel.set_gain)
-        self.pages.addWidget(self.studio_panel)
+        self.headphone_panel = HeadphonePanel(self.settings, self.engine, self._run_async, self._log)
+        self.headphone_panel.sound_changed.connect(self._on_pro_headset_changed)
+        self.pages.addWidget(self.headphone_panel)
         main_lay.addWidget(self.pages, 1)
 
         self._switch_page(0)
@@ -231,7 +230,7 @@ class HeadsetMainWindow(QMainWindow):
         elif idx == 3:
             self._refresh_diagnostics()
         elif idx == 4:
-            self.studio_panel.check()
+            self.headphone_panel.show_state()
 
     # ------------------------------------------------------------------
     # PAGE 0: Audio, Volume/Balance, Output Switch & 10-Band Real-Time EQ
@@ -355,6 +354,7 @@ class HeadsetMainWindow(QMainWindow):
         self.eq_widget = Equalizer10BandWidget(self.settings.eq_gains)
         self.eq_widget.set_eq_enabled(self.settings.eq_enabled)
         self.eq_widget.gains_changed.connect(self._on_eq_gains_changed)
+        self.eq_widget.canvas.on_screen.connect(self._update_spectrum)
         l_eq.addWidget(self.eq_widget)
 
         # Preamp row
@@ -372,8 +372,8 @@ class HeadsetMainWindow(QMainWindow):
         l_eq.addLayout(pre_row)
 
         note = QLabel(
-            "Nota: O Ardour 9 permanece conectado diretamente ao headset (som 100% flat para mixagem), "
-            "enquanto Chrome, jogos, Discord e o sistema passam por este equalizador em tempo real."
+            "Vale em tempo real para o som do sistema: navegador, jogos e chamadas. "
+            "Só ficam de fora programas ligados direto à placa de som."
         )
         note.setObjectName("MutedLabel")
         note.setWordWrap(True)
@@ -624,7 +624,7 @@ class HeadsetMainWindow(QMainWindow):
         return scroll
 
     # ------------------------------------------------------------------
-    # PAGE 3: Anti-Stutter, PipeWire Buffer & Ardour Rescue Panel
+    # PAGE 3: Anti-Stutter, PipeWire Buffer & Rescue Panel
     # ------------------------------------------------------------------
     def _build_page_stability(self) -> QWidget:
         page = QWidget()
@@ -635,7 +635,7 @@ class HeadsetMainWindow(QMainWindow):
         # Card 1: Live Health Telemetry
         c_stat, l_stat = self._make_card()
         hdr = QHBoxLayout()
-        t = QLabel("Monitor em Tempo Real — PipeWire, Headset USB & Ardour 9")
+        t = QLabel("Monitor em Tempo Real — PipeWire & Headset USB")
         t.setObjectName("SectionTitle")
         hdr.addWidget(t)
         hdr.addStretch(1)
@@ -651,14 +651,12 @@ class HeadsetMainWindow(QMainWindow):
         self.lbl_d_profile = QLabel("Perfil Headset: —")
         self.lbl_d_hs_err = QLabel("Erros Headset: —")
         self.lbl_d_pw_err = QLabel("Erros PipeWire (30s): —")
-        self.lbl_d_ardour = QLabel("Ardour 9: —")
         for lbl in (
             self.lbl_d_clock,
             self.lbl_d_driver,
             self.lbl_d_profile,
             self.lbl_d_hs_err,
             self.lbl_d_pw_err,
-            self.lbl_d_ardour,
         ):
             lbl.setStyleSheet(
                 "background-color: #0B0F17; border: 1px solid #1F2937; border-radius: 8px; padding: 8px 10px;"
@@ -667,8 +665,7 @@ class HeadsetMainWindow(QMainWindow):
         grid.addWidget(self.lbl_d_driver, 0, 1)
         grid.addWidget(self.lbl_d_profile, 1, 0)
         grid.addWidget(self.lbl_d_hs_err, 1, 1)
-        grid.addWidget(self.lbl_d_pw_err, 2, 0)
-        grid.addWidget(self.lbl_d_ardour, 2, 1)
+        grid.addWidget(self.lbl_d_pw_err, 2, 0, 1, 2)
         l_stat.addLayout(grid)
         lay.addWidget(c_stat)
 
@@ -702,10 +699,6 @@ class HeadsetMainWindow(QMainWindow):
         btn_stable.setObjectName("SuccessBtn")
         btn_stable.clicked.connect(self._on_enforce_stable)
         act_row.addWidget(btn_stable)
-
-        btn_ardour = QPushButton("🎹 Limpar USB no Ardour")
-        btn_ardour.clicked.connect(self._on_clean_ardour)
-        act_row.addWidget(btn_ardour)
         l_act.addLayout(act_row)
 
         self.chk_auto_stable = QCheckBox(
@@ -788,6 +781,7 @@ class HeadsetMainWindow(QMainWindow):
 
     def _quit_app(self) -> None:
         self._diag_timer.stop()
+        self._stop_spectrum()
         self._dsp_debounce.stop()
         if self._vol_debounce.isActive():
             self._vol_debounce.stop()
@@ -796,9 +790,6 @@ class HeadsetMainWindow(QMainWindow):
             if w.isRunning():
                 w.wait(2500)
         self.voice_panel.shutdown()
-        self.studio_panel.shutdown()
-        if self.settings.studio_enabled:
-            self.engine.leave_studio(push=False)  # the engine is about to stop anyway
         self.settings.save()
         self.engine.stop_voice_monitor()
         self.engine.stop_output_dsp()
@@ -817,9 +808,7 @@ class HeadsetMainWindow(QMainWindow):
             notes = []
             if self.settings.auto_fix_headset_profile:
                 notes.append(self.engine.enforce_stable_headset_profile())
-            if self.settings.studio_enabled:  # the app was closed abruptly while recording: carry on
-                self.engine.force_quantum(STUDIO_QUANTUM)
-            elif self.settings.buffer_applied:
+            if self.settings.buffer_applied:
                 notes.append(self.engine.set_buffer_quantum(self.settings.buffer_quantum))
             sinks = self.engine.list_physical_sinks()
             vol, muted = self.engine.sync_volume_from_hardware()
@@ -845,7 +834,7 @@ class HeadsetMainWindow(QMainWindow):
                 self._log(n)
             self._populate_sinks_combo(sinks)
             self._show_volume(vol, muted)
-            if not self.settings.buffer_applied and not self.settings.studio_enabled and diag.force_quantum.isdigit():
+            if not self.settings.buffer_applied and diag.force_quantum.isdigit():
                 # Show the buffer really in use instead of a saved value that was never applied
                 self.combo_buffer.setCurrentIndex(max(0, self.combo_buffer.findData(int(diag.force_quantum))))
             self._block_ui = True
@@ -922,6 +911,7 @@ class HeadsetMainWindow(QMainWindow):
         def _done(_res):
             self._show_volume(self.settings.volume, self.settings.muted)
             self.settings.save()
+            self._update_spectrum(self.eq_widget.canvas.isVisible())
             self._log(f"Saída alterada para: {self.combo_output.currentText()}")
 
         self._run_async(lambda: self.engine.select_output_sink(name), _done)
@@ -929,6 +919,7 @@ class HeadsetMainWindow(QMainWindow):
     def _on_dsp_toggled(self, checked: bool) -> None:
         if self._block_ui:
             return
+        self.settings.keep_user_choice("dsp_enabled")
         self.settings.dsp_enabled = checked
         self.settings.save()
 
@@ -1030,33 +1021,19 @@ class HeadsetMainWindow(QMainWindow):
         self._run_async(_push, self._refresh_dsp_badge)
 
     def _show_sound_state(self) -> None:
-        """EQ and room may be switched by a preset or by studio mode: show the state really in use."""
+        """EQ and room may be switched by a preset or by the studio headphone sound: show the state really in use."""
         s = self.settings
         self._block_ui = True
+        self.chk_dsp.setChecked(s.dsp_enabled)
         self.chk_eq_on.setChecked(s.eq_enabled)
         self.chk_spatial.setChecked(s.spatial_enabled)
         self._block_ui = False
         self.eq_widget.set_eq_enabled(s.eq_enabled)
         self.radar.update_state(s.spatial_enabled, s.spatial_71_binaural, s.spatial_width, s.spatial_wet)
 
-    def _on_studio_changed(self) -> None:
+    def _on_pro_headset_changed(self, dsp_ok: bool) -> None:
         self._show_sound_state()
-
-        def _read():
-            return self.engine.get_mic_status(), self.engine.get_live_diagnostics()
-
-        def _done(res):
-            if isinstance(res, tuple):
-                self._show_mic_volume(int(res[0]["volume"]))
-                self._render_diagnostics(res[1])
-
-        self._run_async(_read, _done)
-
-    def _show_mic_volume(self, volume: int) -> None:
-        self._block_ui = True
-        self.sl_mic_vol.setValue(volume)
-        self.lbl_mic_vol.setText(f"{volume}%")
-        self._block_ui = False
+        self._update_sidebar_badges(dsp_ok, self.settings.mic_filter_enabled, None)
 
     # ---- Spatial ----
     def _apply_spatial_preset(self, name: str) -> None:
@@ -1267,7 +1244,30 @@ class HeadsetMainWindow(QMainWindow):
             self._log("Relatório de drivers copiado para a área de transferência.")
 
     # ---- Stability & Anti-Stutter ----
+    def _update_spectrum(self, on_screen: bool) -> None:
+        """Listens to the current output only while the EQ graph is on screen."""
+        if not on_screen or not SpectrumReader.available():
+            self._stop_spectrum()
+            return
+        sink = self.settings.target_sink_name or HEADSET_SINK_NAME
+        if self._spectrum and self._spectrum.isRunning() and self._spectrum.sink_name == sink:
+            return
+        self._stop_spectrum()
+        self._spectrum = SpectrumReader(sink, self)
+        self._spectrum.levels.connect(self.eq_widget.canvas.add_levels)
+        self._spectrum.start()
+
+    def _stop_spectrum(self) -> None:
+        reader, self._spectrum = self._spectrum, None
+        if reader:
+            reader.levels.disconnect()
+            reader.stop()
+            reader.deleteLater()
+            self.eq_widget.canvas.clear_levels()
+
     def _auto_refresh_diag(self) -> None:
+        if self._spectrum:  # brings it back if the sound system was restarted
+            self._update_spectrum(self.eq_widget.canvas.isVisible())
         if self.isVisible() and self.pages.currentIndex() == 3:
             self._refresh_diagnostics()
 
@@ -1276,8 +1276,8 @@ class HeadsetMainWindow(QMainWindow):
 
     def _update_sidebar_badges(self, dsp_ok: bool, mic_ok: bool, diag: Optional[LiveDiagnostics]) -> None:
         if dsp_ok:
-            if self.settings.studio_enabled:
-                mode = "Estúdio"
+            if self.settings.pro_headset_enabled:
+                mode = "Profissional"
             elif self.settings.spatial_enabled and self.settings.spatial_71_binaural:
                 mode = "7.1 HRIR"
             else:
@@ -1313,16 +1313,10 @@ class HeadsetMainWindow(QMainWindow):
         pw_tag = "0 erros ✅" if diag.recent_pipewire_errors == 0 else f"{diag.recent_pipewire_errors} erros recentes ❌"
         self.lbl_d_pw_err.setText(f"PipeWire (últimos 30s):  {pw_tag}")
 
-        if diag.ardour_running:
-            self.lbl_d_ardour.setText(f"Ardour 9:  Rodando ({diag.ardour_dsp_pct}% DSP | {diag.ardour_errors} xruns)")
-        else:
-            self.lbl_d_ardour.setText("Ardour 9:  Fechado")
-
         self._update_sidebar_badges(diag.dsp_active, diag.mic_filter_active, diag)
 
     def _on_apply_buffer(self) -> None:
         q = int(self.combo_buffer.currentData())
-        self.settings.keep_user_choice("force_quantum")
         self.settings.buffer_quantum = q
         self.settings.buffer_applied = True
         self.settings.save()
@@ -1334,12 +1328,6 @@ class HeadsetMainWindow(QMainWindow):
     def _on_enforce_stable(self) -> None:
         self._run_async(
             self.engine.enforce_stable_headset_profile,
-            lambda msg: (self._log(str(msg)), self._refresh_diagnostics()),
-        )
-
-    def _on_clean_ardour(self) -> None:
-        self._run_async(
-            self.engine.clean_ardour_usb_inputs,
             lambda msg: (self._log(str(msg)), self._refresh_diagnostics()),
         )
 

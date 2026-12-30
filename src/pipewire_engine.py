@@ -13,12 +13,13 @@ import tempfile
 import threading
 import time
 import wave
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Tuple
 
+from .headphone_profile import headroom
 from .hrir_gen import ensure_hrir_wav
-from .state import AppSettings, EQ_FREQS, STUDIO_QUANTUM
+from .state import AppSettings, EQ_FREQS
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_DIR = PROJECT_ROOT / "config"
@@ -56,23 +57,11 @@ class LiveDiagnostics:
     active_driver: str = "—"
     headset_state: str = "—"
     headset_errors: int = 0
-    ardour_running: bool = False
-    ardour_dsp_pct: float = 0.0
-    ardour_errors: int = 0
     recent_pipewire_errors: int = 0
     headset_profile: str = "—"
     dsp_active: bool = False
     mic_filter_active: bool = False
     raw_lines: List[str] = None
-
-
-@dataclass
-class StudioStatus:
-    ardour_open: bool = False
-    direct: Set[str] = field(default_factory=set)  # tracks fed by the untreated microphone
-    treated: Set[str] = field(default_factory=set)  # tracks fed by the voice chain (noise removal, gate...)
-    swapped: Set[str] = field(default_factory=set)  # tracks this check moved from treated to direct
-    quantum: int = 0  # samples per cycle Ardour is running at; 0 when unknown
 
 
 # Fixed locale: keeps tool output parseable (pactl -f json emits invalid "0,00" floats under pt_BR)
@@ -272,14 +261,37 @@ class PipeWireEngine:
             "high_cut": float(self.settings.spatial_high_cut),
         }
 
+    def _output_eq(self) -> Tuple[List[float], float]:
+        """Gains of the ten bands and preamp (dB): the user's EQ on top of the headset correction."""
+        s = self.settings
+        gains = [float(g) for g in s.eq_gains] if s.eq_enabled else [0.0] * 10
+        preamp = float(s.preamp_db) if s.eq_enabled else 0.0
+        # The correction describes this one headset: it would spoil any other output
+        if s.pro_headset_enabled and (s.target_sink_name or HEADSET_SINK_NAME) == HEADSET_SINK_NAME:
+            gains = [g + c for g, c in zip(gains, s.pro_headset_gains)]
+            preamp -= headroom(s.pro_headset_gains)
+        if s.spatial_enabled:
+            gains[0] += float(s.spatial_bass_lfe)
+            gains[1] += float(s.spatial_bass_lfe)
+        return [max(-12.0, min(12.0, g)) for g in gains], preamp
+
+    def set_pro_headset(self, on: bool) -> bool:
+        """Switch the studio headphone sound. Returns True when the output engine is running."""
+        with self._lock:
+            self.settings.set_pro_headset(on)
+            self.settings.save()
+            if self.settings.dsp_enabled:
+                self._push_live_dsp_params()
+            else:
+                self.stop_output_dsp()
+            return self.settings.dsp_enabled and self.find_node_id(DSP_SINK_NODE) is not None
+
     def _generate_output_dsp_conf(self) -> Path:
         target = self.settings.target_sink_name or HEADSET_SINK_NAME
         use_71 = bool(self.settings.spatial_enabled and self.settings.spatial_71_binaural)
         use_dragonfly = self._has_dragonfly_early()
 
-        gains = list(self.settings.eq_gains) if self.settings.eq_enabled else [0.0] * 10
-        preamp = float(self.settings.preamp_db) if self.settings.eq_enabled else 0.0
-        lfe_boost = float(self.settings.spatial_bass_lfe) if self.settings.spatial_enabled else 0.0
+        gains, preamp = self._output_eq()
 
         nodes: List[str] = []
         links: List[str] = []
@@ -289,9 +301,7 @@ class PipeWireEngine:
             for i, freq in enumerate(EQ_FREQS):
                 label = "bq_lowshelf" if i == 0 else ("bq_highshelf" if i == 9 else "bq_peaking")
                 q = 0.707 if i in (0, 9) else 1.41
-                g = float(gains[i])
-                if i in (0, 1) and lfe_boost:
-                    g = max(-12.0, min(12.0, g + lfe_boost))
+                g = gains[i]
                 # Fold preamp evenly onto shelf/bands or dedicated bq_highshelf at 10Hz?
                 # Better: dedicated mixer gain node before EQ!
                 nodes.append(
@@ -566,9 +576,7 @@ context.modules = [
             return
         self._dsp_node_id = nid
 
-        gains = list(self.settings.eq_gains) if self.settings.eq_enabled else [0.0] * 10
-        preamp = float(self.settings.preamp_db) if self.settings.eq_enabled else 0.0
-        lfe_boost = float(self.settings.spatial_bass_lfe) if self.settings.spatial_enabled else 0.0
+        gains, preamp = self._output_eq()
         lin_pre = round(10.0 ** (preamp / 20.0), 5)
 
         parts: List[str] = [
@@ -576,11 +584,8 @@ context.modules = [
             f'"pre_R:Gain 1" {lin_pre:.5f}',
         ]
         for i in range(10):
-            g = float(gains[i])
-            if i in (0, 1) and lfe_boost:
-                g = max(-12.0, min(12.0, g + lfe_boost))
-            parts.append(f'"eq{i + 1}_L:Gain" {g:.2f}')
-            parts.append(f'"eq{i + 1}_R:Gain" {g:.2f}')
+            parts.append(f'"eq{i + 1}_L:Gain" {gains[i]:.2f}')
+            parts.append(f'"eq{i + 1}_R:Gain" {gains[i]:.2f}')
 
         if self._has_dragonfly_early():
             parts.extend(f'"spatial:{k}" {v:.1f}' for k, v in self._spatial_controls().items())
@@ -899,7 +904,7 @@ context.modules = [
             _run(["wpctl", "set-volume", str(self._monitor_id), f"{self.settings.mic_monitor_volume}%"])
 
     # ------------------------------------------------------------------
-    # Anti-Stutter, Buffer Quantum, Ardour Cleanup & 1-Click Audio Rescue
+    # Anti-Stutter, Buffer Quantum & 1-Click Audio Rescue
     # ------------------------------------------------------------------
     def enforce_stable_headset_profile(self) -> str:
         """Lock GeneralPlus USB headset to Stereo Output ONLY (kills broken mono input!)."""
@@ -908,130 +913,29 @@ context.modules = [
             return "Perfil estável aplicado: Saída Estéreo Analógico (entrada mono defeituosa desativada)."
         return f"Aviso ao ajustar perfil: {err.strip()}"
 
-    def force_quantum(self, quantum: int) -> Tuple[int, str]:
-        rc, _, err = _run(["pw-metadata", "-n", "settings", "0", "clock.force-quantum", str(int(quantum))])
-        return rc, err
-
-    def read_forced_quantum(self) -> int:
-        _, out, _ = _run(["pw-metadata", "-n", "settings", "0", "clock.force-quantum"])
-        m = re.search(r"clock\.force-quantum' value:'(\d+)'", out)
-        return int(m.group(1)) if m else 0
-
     def set_buffer_quantum(self, quantum: int) -> str:
         self.settings.buffer_quantum = int(quantum)
-        rc, err = self.force_quantum(quantum)
+        rc, _, err = _run(["pw-metadata", "-n", "settings", "0", "clock.force-quantum", str(quantum)])
         if rc == 0:
             return f"Buffer PipeWire definido para {quantum} samples." if quantum > 0 else "Buffer PipeWire em modo Automático."
         return f"Erro ao ajustar buffer: {err.strip()}"
 
-    def clean_ardour_usb_inputs(self) -> str:
-        """Unlink physical USB microphone/capture ports from Ardour playback tracks & monitor to prevent clock conflicts.
-
-        In studio mode the Fifine stays linked to the tracks: that link is the recording.
-        """
-        keep = f"{FIFINE_SOURCE_NAME}:" if self.settings.studio_enabled else None
+    @staticmethod
+    def _relink_ardour() -> None:
+        """Resetting the headset drops the links Ardour made to it: give them back, minus the conflicting USB inputs."""
         _, out, _ = _run(["pw-link", "-l"])
-        unlinked = 0
         cur_src = ""
         for line in out.splitlines():
             if not line.startswith(" "):
                 cur_src = line.strip()
             elif "|->" in line and "ardour:" in line:
                 dst = line.split("|->", 1)[1].strip()
-                if keep and cur_src.startswith(keep) and "/audio_in" in dst:
-                    continue
                 if "alsa_input." in cur_src and (
                     "physical_audio_input_monitor_enable" in dst or "/audio_in" in dst
                 ):
-                    rc, _, _ = _run(["pw-link", "-d", cur_src, dst])
-                    if rc == 0:
-                        unlinked += 1
-        # Also ensure Ardour Master is linked directly to physical headset
+                    _run(["pw-link", "-d", cur_src, dst])
         _run(["pw-link", "ardour:Master/audio_out 1", f"{HEADSET_SINK_NAME}:playback_FL"])
         _run(["pw-link", "ardour:Master/audio_out 2", f"{HEADSET_SINK_NAME}:playback_FR"])
-        return (
-            f"Limpeza concluída: {unlinked} conexão(ões) USB conflitante(s) removida(s) do Ardour e Master ligado ao Headset."
-        )
-
-    # ------------------------------------------------------------------
-    # Studio mode (recording in Ardour)
-    # ------------------------------------------------------------------
-    def enter_studio(self) -> StudioStatus:
-        """Neutral sound, short buffer and the untreated microphone in Ardour."""
-        with self._lock:
-            if not self.settings.studio_enabled:
-                self.settings.enter_studio(self.read_forced_quantum(), int(self.get_mic_status()["volume"]))
-                self.settings.save()
-            self.force_quantum(STUDIO_QUANTUM)
-            self._push_live_dsp_params()
-            return self.check_studio()
-
-    def leave_studio(self, push: bool = True) -> None:
-        with self._lock:
-            back = self.settings.leave_studio()
-            self.settings.save()
-            if "force_quantum" in back:
-                self.force_quantum(int(back["force_quantum"]))
-            if "mic_volume" in back:
-                self.set_mic_volume(int(back["mic_volume"]))
-            if push:
-                self._push_live_dsp_params()
-
-    def check_studio(self) -> StudioStatus:
-        """Look at Ardour's inputs and, in studio mode, swap the treated microphone for the direct one."""
-        status = StudioStatus()
-        _, ports, _ = _run(["pw-link", "-i"])
-        status.ardour_open = any(p.startswith("ardour:") for p in ports.splitlines())
-        if not status.ardour_open:
-            return status
-        _, links, _ = _run(["pw-link", "-l"])
-        source = ""
-        for line in links.splitlines():
-            if not line.startswith(" "):
-                source = line.strip()
-                continue
-            if "|->" not in line:
-                continue
-            target = line.split("|->", 1)[1].strip()
-            m = re.match(r"ardour:(.+)/audio_in \d+$", target)
-            if not m or m.group(1) in ("Master", "Monitor"):
-                continue
-            track = m.group(1)
-            if source.startswith(f"{FIFINE_SOURCE_NAME}:"):
-                status.direct.add(track)
-            elif source.startswith(f"{MIC_SOURCE_NODE}:"):
-                raw = f"{FIFINE_SOURCE_NAME}:capture_FL"
-                if self.settings.studio_enabled and self._swap_link(source, raw, target):
-                    status.direct.add(track)
-                    status.swapped.add(track)
-                else:
-                    status.treated.add(track)
-        status.quantum = self._ardour_quantum()
-        return status
-
-    @staticmethod
-    def _swap_link(old: str, new: str, target: str) -> bool:
-        """Link the new source before dropping the old one, so a failure never leaves the track without input."""
-        rc, _, err = _run(["pw-link", new, target])
-        if rc != 0 and "exist" not in err.lower():
-            return False
-        _run(["pw-link", "-d", old, target])
-        return True
-
-    @staticmethod
-    def _ardour_quantum() -> int:
-        """Ardour may ask PipeWire for a buffer size of its own, so read the one really in use."""
-        _, out, _ = _run(["timeout", "2.2", "pw-top", "-b", "-n", "2"], timeout=3.5)
-        driver = 0
-        for line in out.split("S   ID  QUANT")[-1].splitlines():
-            parts = line.split()
-            if len(parts) < 9 or not parts[2].isdigit():
-                continue
-            if not re.search(r"\s[+=]\s", line):  # followers are marked with + or =
-                driver = int(parts[2])
-            if parts[-1] == "ardour":
-                return driver
-        return 0
 
     def unlock_and_reset_audio(self) -> str:
         """1-Click rescue when GeneralPlus USB ALSA enters Broken Pipe / Bad FD state."""
@@ -1051,8 +955,8 @@ context.modules = [
                 _run(["amixer", "-c", cidx, "set", "Speaker", "unmute", "90%"])
                 break
 
-        # 3. Clean Ardour USB conflicts
-        logs.append(self.clean_ardour_usb_inputs())
+        # 3. Give Ardour its headset links back; does nothing when it is closed
+        self._relink_ardour()
 
         # 4. Restart DSP if enabled, else set physical sink default
         if self.settings.dsp_enabled:
@@ -1103,15 +1007,6 @@ context.modules = [
             if "GeneralPlus" in s and "alsa_output" in s:
                 diag.headset_state = f"{state_ch} ({quant} @ {parts[3]} Hz)" if quant != "0" else f"{state_ch} (Suspenso/Inativo)"
                 diag.headset_errors = err_val
-                diag.raw_lines.append(s)
-            elif "ardour" in s.lower():
-                diag.ardour_running = True
-                diag.ardour_errors = err_val
-                try:
-                    bq = float(parts[7].replace(",", "."))
-                    diag.ardour_dsp_pct = round(bq * 100.0, 1)
-                except Exception:
-                    pass
                 diag.raw_lines.append(s)
             elif "headset_ctrl_" in s or "FIFINE" in s:
                 diag.raw_lines.append(s)
