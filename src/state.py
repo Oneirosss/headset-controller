@@ -16,11 +16,18 @@ EQ_LABELS: List[str] = ["32", "64", "125", "250", "500", "1k", "2k", "4k", "8k",
 EQ_PRESETS: Dict[str, List[float]] = {
     "Estúdio (Flat)": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
     "Música / Hi-Fi": [2.5, 3.5, 1.5, 0.0, -0.5, 0.0, 1.5, 2.5, 3.0, 2.0],
+    # Neutral bass, less "box" around 250-500 Hz and more voice/detail: for headphones that sound muffled
+    "Música Clara": [0.0, 0.0, -0.5, -2.0, -1.5, 0.0, 2.5, 3.5, 3.0, 2.0],
     "Jogos FPS (Passos)": [-2.0, -1.5, -1.0, 1.0, 2.0, 3.0, 4.5, 5.0, 2.5, 1.0],
     "Bass Boost": [6.5, 6.0, 4.0, 1.5, 0.0, 0.0, 0.5, 1.0, 1.0, 0.5],
     "Voz / Podcast": [-4.0, -2.5, -1.0, 0.5, 1.5, 2.5, 3.5, 2.0, 0.5, -1.0],
     "Cinema / Imersão": [4.5, 3.5, 1.5, -0.5, 0.0, 1.0, 2.0, 2.5, 2.0, 1.5],
 }
+
+# EQ presets that also switch the room effect off while they are selected
+DRY_EQ_PRESETS = {"Música Clara"}
+
+STUDIO_QUANTUM = 256  # 5.3 ms at 48 kHz: low delay for playing along while recording
 
 # Dragonfly Early Reflections programs (0..7)
 # "surround71" (optional): switches the 8-channel 7.1 mode on/off; presets without it keep the user's choice
@@ -87,9 +94,10 @@ MIC_PRESETS: Dict[str, Dict[str, float]] = {
         "deess": 0, "comp": 20, "output_gain": 0.0,
     },
     "Discord / Jogos": {
-        "nr_reduction": 60, "gate": 80, "gate_hold": 250, "hpf_freq": 90,
-        "eq_low": 0.0, "eq_mud": -2.0, "eq_presence": 2.5, "eq_air": 1.0,
-        "deess": 30, "comp": 45, "output_gain": 0.0,
+        # Tuned on a real voice: a stricter gate swallowed word endings and a higher cut thinned the voice
+        "nr_reduction": 48, "gate": 60, "gate_hold": 350, "hpf_freq": 70,
+        "eq_low": 0.0, "eq_mud": -1.0, "eq_presence": 1.5, "eq_air": 1.0,
+        "deess": 20, "comp": 45, "output_gain": 6.0,
     },
     "Streaming": {
         "nr_reduction": 48, "gate": 50, "gate_hold": 300, "hpf_freq": 80,
@@ -129,6 +137,11 @@ class AppSettings:
     eq_preset: str = "Estúdio (Flat)"
     eq_gains: List[float] = field(default_factory=lambda: [0.0] * 10)
     preamp_db: float = 0.0
+    room_paused_by_eq: bool = False  # the room was on when a DRY_EQ_PRESETS preset switched it off
+
+    # Studio mode: neutral sound and short buffer for recording. studio_restore holds what to give back on leaving
+    studio_enabled: bool = False
+    studio_restore: Dict[str, object] = field(default_factory=dict)
 
     # Spatial 7.1
     spatial_preset: str = "Desligado"
@@ -145,25 +158,78 @@ class AppSettings:
     # Microphone (Fifine K658)
     mic_filter_enabled: bool = False
     mic_preset: str = "Discord / Jogos"
-    mic_nr_reduction: int = 60  # dB
-    mic_gate: int = 80  # minimum speech probability (%) that opens the gate; 0 = always open
-    mic_gate_hold: int = 250  # ms
-    mic_hpf_freq: int = 90  # Hz
+    mic_nr_reduction: int = 48  # dB
+    mic_gate: int = 60  # minimum speech probability (%) that opens the gate; 0 = always open
+    mic_gate_hold: int = 350  # ms
+    mic_near_level: int = -70  # dBFS; quieter voices are muted (-70 = off). Calibrated per user, not by presets
+    mic_hpf_freq: int = 70  # Hz
     mic_eq_low: float = 0.0  # dB
-    mic_eq_mud: float = -2.0
-    mic_eq_presence: float = 2.5
+    mic_eq_mud: float = -1.0
+    mic_eq_presence: float = 1.5
     mic_eq_air: float = 1.0
-    mic_deess: int = 30  # %
+    mic_deess: int = 20  # %
     mic_comp: int = 45  # %
-    mic_output_gain: float = 0.0  # dB
+    mic_output_gain: float = 6.0  # dB
     mic_sidetone_enabled: bool = False
     mic_sidetone_volume: int = 50
+    mic_monitor_enabled: bool = False  # hear yourself on the selected output (software, any headphone)
+    mic_monitor_treated: bool = False  # True: after the voice chain, whose +33 ms sound like an echo of yourself
+    mic_monitor_volume: int = 100  # 0..150 %
 
     # Stability & Ardour
     buffer_quantum: int = 1024
     buffer_applied: bool = False  # True once the user clicks "Aplicar Buffer": re-applied on every start
     auto_fix_headset_profile: bool = True
     minimize_to_tray: bool = True
+
+    # ---- EQ preset + room effect ----
+    def select_eq_preset(self, name: str) -> None:
+        """Apply an EQ preset; the dry ones pause the room effect and the next preset brings it back."""
+        self.eq_preset = name
+        self.eq_gains = list(EQ_PRESETS[name])
+        if name in DRY_EQ_PRESETS:
+            if self._room_wanted():
+                self.room_paused_by_eq = True
+                self._want_room(False)
+        elif self.room_paused_by_eq:
+            self.room_paused_by_eq = False
+            self._want_room(True)
+
+    def _room_wanted(self) -> bool:
+        return bool(self.studio_restore.get("spatial_enabled", self.spatial_enabled))
+
+    def _want_room(self, on: bool) -> None:
+        if "spatial_enabled" in self.studio_restore:  # studio mode keeps it off for now
+            self.studio_restore["spatial_enabled"] = on
+        else:
+            self.spatial_enabled = on
+
+    def keep_user_choice(self, key: str) -> None:
+        """The user changed this by hand: no preset or mode may undo it later."""
+        self.studio_restore.pop(key, None)
+        if key == "spatial_enabled":
+            self.room_paused_by_eq = False
+
+    # ---- studio mode ----
+    def enter_studio(self, force_quantum: int, mic_volume: int) -> None:
+        if self.studio_enabled:
+            return
+        self.studio_restore = {
+            "eq_enabled": self.eq_enabled,
+            "spatial_enabled": self.spatial_enabled,
+            "force_quantum": int(force_quantum),
+            "mic_volume": int(mic_volume),
+        }
+        self.studio_enabled = True
+        self.eq_enabled = self.spatial_enabled = False
+
+    def leave_studio(self) -> Dict[str, object]:
+        """Give the sound settings back; returns what the engine still has to restore (buffer, mic gain)."""
+        back, self.studio_restore = self.studio_restore, {}
+        self.studio_enabled = False
+        self.eq_enabled = bool(back.pop("eq_enabled", self.eq_enabled))
+        self.spatial_enabled = bool(back.pop("spatial_enabled", self.spatial_enabled))
+        return back
 
     def save(self) -> None:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -184,6 +250,8 @@ class AppSettings:
                     setattr(obj, k, v)
             if not isinstance(obj.eq_gains, list) or len(obj.eq_gains) != 10:
                 obj.eq_gains = [0.0] * 10
+            if not isinstance(obj.studio_restore, dict):
+                obj.studio_restore = {}
             return obj
         except Exception:
             return cls()

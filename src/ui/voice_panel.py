@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from statistics import median
 from typing import Callable, Dict, List, NamedTuple, Optional
 
 from PyQt5.QtCore import QRectF, Qt, QTimer, pyqtSignal
@@ -24,6 +25,8 @@ from ..pipewire_engine import FIFINE_SOURCE_NAME, MIC_SOURCE_NODE, PipeWireEngin
 from ..state import AppSettings, MIC_PRESETS
 
 TAKE_SECONDS = 6
+CALIBRATION_SECONDS = 6
+NEAR_MARGIN_DB = 10  # the gate opens this far below the user's own voice
 CUSTOM_PRESET = "Personalizado"
 
 
@@ -48,6 +51,9 @@ CLEANING: List[Control] = [
             "Tempo que o microfone continua aberto depois que você para de falar."),
     Control("hpf_freq", "Corte de graves", 20, 200, 1, " Hz",
             "Remove tudo abaixo desta frequência: vibração da mesa, vento e sopro.", "Desligado"),
+    Control("near_level", "Só a minha voz", -70, -15, 1, " dB",
+            "Silencia vozes mais fracas que este nível (outras pessoas, TV). É a linha amarela no medidor "
+            "de entrada: a sua voz deve passar dela. Se cortar você, diminua.", "Desligado"),
 ]
 VOICE: List[Control] = [
     Control("eq_low", "Corpo da voz", -60, 60, 10, " dB", "Graves em torno de 160 Hz: voz mais cheia ou mais fina."),
@@ -72,6 +78,7 @@ class LevelMeter(QWidget):
         self._title = title
         self._rms = self._peak = self._hold = FLOOR_DB
         self._active = False
+        self._marker = FLOOR_DB
         self.setMinimumHeight(26)
 
     def set_level(self, rms: float, peak: float) -> None:
@@ -79,6 +86,10 @@ class LevelMeter(QWidget):
         self._rms = max(rms, self._rms - 3.0)  # quick rise, smooth fall
         self._peak = peak
         self._hold = max(peak, self._hold - 0.8)
+        self.update()
+
+    def set_marker(self, db: float) -> None:
+        self._marker = db
         self.update()
 
     def clear(self) -> None:
@@ -110,6 +121,9 @@ class LevelMeter(QWidget):
             if self._hold > self.MIN_DB:
                 p.setBrush(QColor("#EF4444" if self._hold > -1.0 else "#F8FAFC"))
                 p.drawRect(QRectF(min(self._x(self._hold, bar), bar.right() - 2), bar.top(), 2, bar.height()))
+        if self._marker > self.MIN_DB:
+            p.setBrush(QColor("#FBBF24"))
+            p.drawRect(QRectF(self._x(self._marker, bar) - 1, bar.top() - 3, 2, bar.height() + 6))
         text = "—" if not self._active else "silêncio" if self._hold <= self.MIN_DB else f"{self._hold:.0f} dB"
         p.setPen(QColor("#38BDF8"))
         p.drawText(QRectF(self.width() - 74, 0, 74, self.height()), int(Qt.AlignVCenter | Qt.AlignRight), text)
@@ -139,6 +153,7 @@ class VoicePanel(QFrame):
         self._debounce.setSingleShot(True)
         self._debounce.setInterval(45)
         self._debounce.timeout.connect(lambda: self._run_async(self.engine.push_live_mic_params))
+        self._calibration: Optional[List[float]] = None  # input levels while the user speaks
         self._countdown = QTimer(self)
         self._countdown.setInterval(1000)
         self._countdown.timeout.connect(self._tick_countdown)
@@ -189,7 +204,13 @@ class VoicePanel(QFrame):
 
         columns = QHBoxLayout()
         columns.setSpacing(26)
-        columns.addLayout(self._build_group("Limpeza", CLEANING), 1)
+        cleaning = self._build_group("Limpeza", CLEANING)
+        self.btn_calibrate = QPushButton("🎯 Calibrar com a minha voz")
+        self.btn_calibrate.setToolTip("Fale normalmente por alguns segundos, com os outros em silêncio.")
+        self.btn_calibrate.clicked.connect(self._on_calibrate)
+        cleaning.addWidget(self.btn_calibrate, len(CLEANING) + 1, 0, 1, 3)
+        self.meter_in.set_marker(self.settings.mic_near_level)
+        columns.addLayout(cleaning, 1)
         columns.addLayout(self._build_group("Voz", VOICE), 1)
         lay.addLayout(columns)
 
@@ -237,7 +258,7 @@ class VoicePanel(QFrame):
             grid.addWidget(value, row, 2)
             self._sliders[c.field] = slider
             self._values[c.field] = value
-        grid.setRowStretch(len(controls) + 1, 1)
+        grid.setRowStretch(len(controls) + 2, 1)
         return grid
 
     @staticmethod
@@ -249,10 +270,12 @@ class VoicePanel(QFrame):
     # ---- settings ----
     def _on_slider(self, c: Control, raw: int) -> None:
         self._values[c.field].setText(self._format(c, raw))
+        if c.field == "near_level":
+            self.meter_in.set_marker(raw)
         if self._block:
             return
         setattr(self.settings, f"mic_{c.field}", raw / c.scale if c.scale > 1 else raw)
-        if self.settings.mic_preset != CUSTOM_PRESET:
+        if c.field in MIC_PRESETS.get(self.settings.mic_preset, {}):
             self.settings.mic_preset = CUSTOM_PRESET
             self._preset_group.setExclusive(False)
             for b in self._preset_group.buttons():
@@ -326,6 +349,8 @@ class VoicePanel(QFrame):
         for key, (node, meter) in sources.items():
             reader = LevelReader(node, self)
             reader.level.connect(meter.set_level)
+            if key == "raw":
+                reader.level.connect(self._on_input_level)
             reader.take_ready.connect(lambda take, k=key: self._on_take(k, take))
             self._readers[key] = reader
             reader.start()
@@ -339,9 +364,39 @@ class VoicePanel(QFrame):
             reader.deleteLater()
         self.meter_in.clear()
         self.meter_out.clear()
+        if self._calibration is not None:
+            self._end_calibration()
         if self._countdown.isActive():
             self._countdown.stop()
             self._finish_take()
+
+    # ---- calibration of "Só a minha voz" ----
+    def _on_calibrate(self) -> None:
+        self._calibration = []
+        self.btn_calibrate.setEnabled(False)
+
+    def _end_calibration(self, text: str = "🎯 Calibrar com a minha voz") -> None:
+        self._calibration = None
+        self.btn_calibrate.setText(text)
+        self.btn_calibrate.setEnabled(True)
+
+    def _on_input_level(self, rms: float, _peak: float) -> None:
+        if self._calibration is None:
+            return
+        self._calibration.append(rms)
+        left = CALIBRATION_SECONDS - len(self._calibration) // 20  # one level every 50 ms
+        self.btn_calibrate.setText(f"🎙 Fale normalmente... {left}")
+        if left > 0:
+            return
+        levels = sorted(self._calibration)
+        loudest = levels[int(len(levels) * 0.95)]
+        voice = median(v for v in levels if v > loudest - 15.0)
+        noise = levels[len(levels) // 10]
+        if voice < -50.0 or voice - noise < 10.0:
+            self._end_calibration("Não ouvi sua voz. Tentar de novo")
+            return
+        self._sliders["near_level"].setValue(int(round(voice - NEAR_MARGIN_DB)))
+        self._end_calibration("✔ Calibrado. Calibrar de novo")
 
     # ---- A/B test ----
     def _on_record(self) -> None:

@@ -5,6 +5,8 @@
  *   - "Reduction (dB)":     how far the noise is pushed down (a bit of residue sounds more natural)
  *   - "Voice Gate (%)":     mutes the pauses when the network's speech probability is below this value
  *   - "Gate Hold (ms)":     keeps the gate open after speech, so word endings are not cut
+ *   - "Near Voice (dB)":    the gate only opens for sound at least this loud. The network cannot tell people
+ *                           apart, but whoever is at the microphone arrives much louder than everyone else
  * RNNoise scores each frame before outputting it, so the gate is already open when a word begins.
  * Total latency: 30 ms (10 ms of buffering + 20 ms inside RNNoise 0.2).
  *
@@ -45,8 +47,10 @@ enum { H_BELOW = 1, H_ABOVE = 2, H_DEF_MIN = 0x40, H_DEF_MID = 0xC0, H_DEF_HIGH 
 #define RNN_DELAY (2 * FRAME) /* delay between RNNoise input and output */
 #define DRY_LEN (RNN_DELAY + FRAME)
 #define GATE_FLOOR 0.01f      /* closed gate: -40 dB, no abrupt digital silence */
+#define NEAR_OFF -70.0f       /* "Near Voice" at its minimum: disabled */
+#define NEAR_KEEP 0.25f       /* once open, -6 dB is enough to stay open (soft syllables) */
 
-enum { IN, OUT, REDUCTION, GATE, HOLD, N_PORTS };
+enum { IN, OUT, REDUCTION, GATE, HOLD, NEAR, N_PORTS };
 
 typedef struct {
     LADSPA_Data *port[N_PORTS];
@@ -54,7 +58,7 @@ typedef struct {
     float in[FRAME], out[FRAME];
     float dry[DRY_LEN];                  /* aligns the dry signal with the RNNoise output */
     int pos, hold_left;                  /* sample index in the frame / samples left with the gate open */
-    float gain;
+    float gain, power;                   /* gate gain / input power over the last ~20 ms */
 } Voice;
 
 static float control(const Voice *v, int p, float def, float lo, float hi) {
@@ -73,13 +77,20 @@ static void process_frame(Voice *v) {
     const float residue = powf(10.0f, -control(v, REDUCTION, 40.0f, 0.0f, 60.0f) / 20.0f);
     for (int i = 0; i < FRAME; i++) wet[i] = wet[i] / 32768.0f * (1.0f - residue) + v->dry[i] * residue;
 
-    /* gate: the score is RNN_DELAY ahead of the audio */
+    /* gate: the score and the input level are RNN_DELAY ahead of the audio */
     const float threshold = control(v, GATE, 0.0f, 0.0f, 99.0f);
-    if (threshold <= 0.0f || speech >= threshold)
+    const float near_db = control(v, NEAR, NEAR_OFF, NEAR_OFF, -10.0f);
+    float power = 0.0f;
+    for (int i = 0; i < FRAME; i++) power += v->in[i] * v->in[i];
+    v->power += (power / FRAME - v->power) * 0.6f;
+    float near = near_db <= NEAR_OFF ? 0.0f : powf(10.0f, near_db / 10.0f);
+    if (v->hold_left > 0) near *= NEAR_KEEP;
+    const int always = threshold <= 0.0f && near <= 0.0f;
+    if (always || (speech >= threshold && v->power >= near))
         v->hold_left = (int)(control(v, HOLD, 250.0f, 0.0f, 2000.0f) * 48.0f) + RNN_DELAY;
     else if (v->hold_left > 0)
         v->hold_left -= FRAME;
-    const float target = (threshold <= 0.0f || v->hold_left > 0) ? 1.0f : GATE_FLOOR;
+    const float target = v->hold_left > 0 ? 1.0f : GATE_FLOOR;
     const float coef = target > v->gain ? 1.0f / (48.0f * 3.0f) : 1.0f / (48.0f * 40.0f); /* 3 ms open, 40 ms close */
 
     for (int i = 0; i < FRAME; i++) {
@@ -111,6 +122,7 @@ static void activate(LADSPA_Handle h) {
     memset(v->dry, 0, sizeof(v->dry));
     v->pos = v->hold_left = 0;
     v->gain = 1.0f;
+    v->power = 0.0f;
 }
 
 static LADSPA_Handle instantiate(const LADSPA_Descriptor *d, unsigned long rate) {
@@ -133,15 +145,16 @@ static void cleanup(LADSPA_Handle h) {
 }
 
 static const int port_desc[N_PORTS] = {
-    P_INPUT | P_AUDIO, P_OUTPUT | P_AUDIO, P_INPUT | P_CONTROL, P_INPUT | P_CONTROL, P_INPUT | P_CONTROL,
+    P_INPUT | P_AUDIO,   P_OUTPUT | P_AUDIO,  P_INPUT | P_CONTROL,
+    P_INPUT | P_CONTROL, P_INPUT | P_CONTROL, P_INPUT | P_CONTROL,
 };
 static const char *const port_names[N_PORTS] = {
-    "Input", "Output", "Reduction (dB)", "Voice Gate (%)", "Gate Hold (ms)",
+    "Input", "Output", "Reduction (dB)", "Voice Gate (%)", "Gate Hold (ms)", "Near Voice (dB)",
 };
 static const LADSPA_PortRangeHint port_hints[N_PORTS] = {
     {0, 0, 0}, {0, 0, 0},
     {H_BELOW | H_ABOVE | H_DEF_MAX, 0, 60}, {H_BELOW | H_ABOVE | H_DEF_MIN, 0, 99},
-    {H_BELOW | H_ABOVE | H_DEF_MID, 0, 2000},
+    {H_BELOW | H_ABOVE | H_DEF_MID, 0, 2000}, {H_BELOW | H_ABOVE | H_DEF_MIN, NEAR_OFF, -10},
 };
 static const LADSPA_Descriptor descriptor = {
     .UniqueID = 0x4843, .Label = "hc_voice_denoise", .Name = "Headset Controller Voice Denoiser",

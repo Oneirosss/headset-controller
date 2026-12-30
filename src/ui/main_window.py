@@ -35,11 +35,22 @@ from ..state import (
     BUFFER_PRESETS,
     EQ_PRESETS,
     SPATIAL_PRESETS,
+    STUDIO_QUANTUM,
 )
 from .eq_widget import Equalizer10BandWidget, SpatialRadarWidget
+from .studio_panel import StudioPanel
 from .theme import DARK_QSS
 from .voice_panel import VoicePanel
 
+EQ_PRESET_LABELS = {  # short names, so that the whole row fits in the smallest window
+    "Estúdio (Flat)": "Neutro",
+    "Jogos FPS (Passos)": "Jogos FPS",
+    "Cinema / Imersão": "Cinema",
+}
+EQ_PRESET_TIPS = {
+    "Música Clara": "Para som abafado: menos grave, voz mais à frente e sem o eco de sala.\n"
+                    "A sala volta sozinha quando você escolher outro ajuste.",
+}
 ICON_PATH = Path(__file__).resolve().parent.parent.parent / "assets" / "headset-controller.svg"
 
 
@@ -161,6 +172,7 @@ class HeadsetMainWindow(QMainWindow):
             ("🌐  Espacial / Surround 7.1", 1),
             ("🎙️  Microfone && Driver", 2),
             ("🛡️  Anti-Travamento", 3),
+            ("🎼  Estúdio / Gravação", 4),
         ]
         for text, idx in nav_items:
             btn = QPushButton(text)
@@ -199,6 +211,11 @@ class HeadsetMainWindow(QMainWindow):
         self.pages.addWidget(self._build_page_spatial())
         self.pages.addWidget(self._build_page_mic_driver())
         self.pages.addWidget(self._build_page_stability())
+        self.studio_panel = StudioPanel(self.settings, self.engine, self._run_async, self._log)
+        self.studio_panel.studio_changed.connect(self._on_studio_changed)
+        self.studio_panel.gain_changed.connect(self.sl_mic_vol.setValue)
+        self.sl_mic_vol.valueChanged.connect(self.studio_panel.set_gain)
+        self.pages.addWidget(self.studio_panel)
         main_lay.addWidget(self.pages, 1)
 
         self._switch_page(0)
@@ -213,6 +230,8 @@ class HeadsetMainWindow(QMainWindow):
             self._refresh_drivers_and_mic()
         elif idx == 3:
             self._refresh_diagnostics()
+        elif idx == 4:
+            self.studio_panel.check()
 
     # ------------------------------------------------------------------
     # PAGE 0: Audio, Volume/Balance, Output Switch & 10-Band Real-Time EQ
@@ -321,10 +340,11 @@ class HeadsetMainWindow(QMainWindow):
         self._eq_preset_group.setExclusive(True)
         self._eq_preset_btns = {}
         for name in EQ_PRESETS:
-            b = QPushButton(name)
+            b = QPushButton(EQ_PRESET_LABELS.get(name, name))
             b.setObjectName("PresetBtn")
             b.setCheckable(True)
             b.setChecked(name == self.settings.eq_preset)
+            b.setToolTip(EQ_PRESET_TIPS.get(name, name))
             b.clicked.connect(lambda _, n=name: self._apply_eq_preset(n))
             self._eq_preset_group.addButton(b)
             self._eq_preset_btns[name] = b
@@ -521,9 +541,37 @@ class HeadsetMainWindow(QMainWindow):
         m_row.addWidget(self.lbl_mic_vol)
         l_mic.addLayout(m_row)
 
+        # Hear yourself on the headphones in use
+        mon_row = QHBoxLayout()
+        self.chk_monitor = QCheckBox("Ouvir a minha voz no headset")
+        self.chk_monitor.setToolTip("Use só com fones: em caixas de som causa microfonia.")
+        self.chk_monitor.setChecked(self.settings.mic_monitor_enabled)
+        self.chk_monitor.toggled.connect(self._on_monitor_changed)
+        mon_row.addWidget(self.chk_monitor)
+        self.combo_monitor = QComboBox()
+        self.combo_monitor.addItem("Direta (sem eco)", False)
+        self.combo_monitor.addItem("Tratada (com atraso)", True)
+        self.combo_monitor.setToolTip(
+            "Direta: quase sem atraso, com o ruído do ambiente.\n"
+            "Tratada: como os outros ouvem você, mas o atraso do tratamento soa como eco."
+        )
+        self.combo_monitor.setCurrentIndex(1 if self.settings.mic_monitor_treated else 0)
+        self.combo_monitor.currentIndexChanged.connect(self._on_monitor_changed)
+        mon_row.addWidget(self.combo_monitor)
+        self.sl_monitor = QSlider(Qt.Horizontal)
+        self.sl_monitor.setRange(0, 150)
+        self.sl_monitor.setValue(self.settings.mic_monitor_volume)
+        self.sl_monitor.valueChanged.connect(self._on_monitor_volume)
+        mon_row.addWidget(self.sl_monitor, 1)
+        self.lbl_monitor = QLabel(f"{self.settings.mic_monitor_volume}%")
+        self.lbl_monitor.setObjectName("ValueBadge")
+        self.lbl_monitor.setFixedWidth(48)
+        mon_row.addWidget(self.lbl_monitor)
+        l_mic.addLayout(mon_row)
+
         # Hardware Sidetone row
         st_row = QHBoxLayout()
-        self.chk_sidetone = QCheckBox("Retorno direto no fone do K658 (Sidetone)")
+        self.chk_sidetone = QCheckBox("Retorno do próprio K658 (fone ligado nele)")
         self.chk_sidetone.setChecked(self.settings.mic_sidetone_enabled)
         self.chk_sidetone.toggled.connect(self._on_sidetone_changed)
         st_row.addWidget(self.chk_sidetone)
@@ -748,7 +796,11 @@ class HeadsetMainWindow(QMainWindow):
             if w.isRunning():
                 w.wait(2500)
         self.voice_panel.shutdown()
+        self.studio_panel.shutdown()
+        if self.settings.studio_enabled:
+            self.engine.leave_studio(push=False)  # the engine is about to stop anyway
         self.settings.save()
+        self.engine.stop_voice_monitor()
         self.engine.stop_output_dsp()
         self.engine.stop_mic_filter()
         self.tray.hide()
@@ -765,7 +817,9 @@ class HeadsetMainWindow(QMainWindow):
             notes = []
             if self.settings.auto_fix_headset_profile:
                 notes.append(self.engine.enforce_stable_headset_profile())
-            if self.settings.buffer_applied:
+            if self.settings.studio_enabled:  # the app was closed abruptly while recording: carry on
+                self.engine.force_quantum(STUDIO_QUANTUM)
+            elif self.settings.buffer_applied:
                 notes.append(self.engine.set_buffer_quantum(self.settings.buffer_quantum))
             sinks = self.engine.list_physical_sinks()
             vol, muted = self.engine.sync_volume_from_hardware()
@@ -776,6 +830,8 @@ class HeadsetMainWindow(QMainWindow):
                     mic_ok = self.engine.start_mic_filter()
                 except Exception as exc:  # a broken voice chain must not block the rest of the window
                     mic_ok = f"Erro: {exc}"
+            else:
+                self.engine.sync_voice_monitor()
             mic_st = self.engine.get_mic_status()
             diag = self.engine.get_live_diagnostics()
             return (notes, sinks, vol, muted, dsp_ok, mic_ok, mic_st, diag)
@@ -789,7 +845,7 @@ class HeadsetMainWindow(QMainWindow):
                 self._log(n)
             self._populate_sinks_combo(sinks)
             self._show_volume(vol, muted)
-            if not self.settings.buffer_applied and diag.force_quantum.isdigit():
+            if not self.settings.buffer_applied and not self.settings.studio_enabled and diag.force_quantum.isdigit():
                 # Show the buffer really in use instead of a saved value that was never applied
                 self.combo_buffer.setCurrentIndex(max(0, self.combo_buffer.findData(int(diag.force_quantum))))
             self._block_ui = True
@@ -859,6 +915,9 @@ class HeadsetMainWindow(QMainWindow):
             return
         self.settings.target_sink_name = name
         self.settings.save()
+
+        if self.chk_monitor.isChecked():
+            self.chk_monitor.setChecked(False)  # the new output may be loudspeakers: avoid feedback howl
 
         def _done(_res):
             self._show_volume(self.settings.volume, self.settings.muted)
@@ -930,20 +989,22 @@ class HeadsetMainWindow(QMainWindow):
         self.settings.save()
 
     def _on_eq_enabled_toggled(self, checked: bool) -> None:
+        if self._block_ui:
+            return
+        self.settings.keep_user_choice("eq_enabled")
         self.settings.eq_enabled = checked
         self.eq_widget.set_eq_enabled(checked)
         self.settings.save()
         self._dsp_debounce.start()
 
     def _apply_eq_preset(self, name: str) -> None:
-        gains = EQ_PRESETS.get(name)
-        if gains is None:
+        if name not in EQ_PRESETS:
             return
-        self.settings.eq_preset = name
-        self.settings.eq_gains = list(gains)
+        self.settings.select_eq_preset(name)
         if name in self._eq_preset_btns:
             self._eq_preset_btns[name].setChecked(True)
-        self.eq_widget.set_gains(gains, emit=False)
+        self.eq_widget.set_gains(self.settings.eq_gains, emit=False)
+        self._show_sound_state()
         self.settings.save()
         self._dsp_debounce.start()
 
@@ -968,11 +1029,41 @@ class HeadsetMainWindow(QMainWindow):
 
         self._run_async(_push, self._refresh_dsp_badge)
 
+    def _show_sound_state(self) -> None:
+        """EQ and room may be switched by a preset or by studio mode: show the state really in use."""
+        s = self.settings
+        self._block_ui = True
+        self.chk_eq_on.setChecked(s.eq_enabled)
+        self.chk_spatial.setChecked(s.spatial_enabled)
+        self._block_ui = False
+        self.eq_widget.set_eq_enabled(s.eq_enabled)
+        self.radar.update_state(s.spatial_enabled, s.spatial_71_binaural, s.spatial_width, s.spatial_wet)
+
+    def _on_studio_changed(self) -> None:
+        self._show_sound_state()
+
+        def _read():
+            return self.engine.get_mic_status(), self.engine.get_live_diagnostics()
+
+        def _done(res):
+            if isinstance(res, tuple):
+                self._show_mic_volume(int(res[0]["volume"]))
+                self._render_diagnostics(res[1])
+
+        self._run_async(_read, _done)
+
+    def _show_mic_volume(self, volume: int) -> None:
+        self._block_ui = True
+        self.sl_mic_vol.setValue(volume)
+        self.lbl_mic_vol.setText(f"{volume}%")
+        self._block_ui = False
+
     # ---- Spatial ----
     def _apply_spatial_preset(self, name: str) -> None:
         p = SPATIAL_PRESETS.get(name)
         if not p:
             return
+        self.settings.keep_user_choice("spatial_enabled")
         self._block_ui = True
         self.settings.spatial_preset = name
         self.settings.spatial_enabled = bool(p["enabled"])
@@ -1018,6 +1109,7 @@ class HeadsetMainWindow(QMainWindow):
             # Nothing would be audible at 0% immersion: start from a neutral room
             self._apply_spatial_preset("Sala de Estúdio")
             return
+        self.settings.keep_user_choice("spatial_enabled")
         self.settings.spatial_enabled = checked
         if checked:
             self._ensure_dsp_on()
@@ -1037,6 +1129,7 @@ class HeadsetMainWindow(QMainWindow):
                 self.settings.spatial_preset = "Personalizado"
                 self._clear_preset_highlight(self._sp_preset_group)
         if checked and not self.settings.spatial_enabled:
+            self.settings.keep_user_choice("spatial_enabled")
             self.settings.spatial_enabled = True
             self._block_ui = True
             self.chk_spatial.setChecked(True)
@@ -1102,6 +1195,23 @@ class HeadsetMainWindow(QMainWindow):
         self._update_mic_mute_btn(muted)
         self.engine.set_mic_mute(muted)
 
+    def _on_monitor_changed(self) -> None:
+        self.settings.mic_monitor_enabled = self.chk_monitor.isChecked()
+        self.settings.mic_monitor_treated = bool(self.combo_monitor.currentData())
+        self.settings.save()
+
+        def _done(running) -> None:
+            if self.settings.mic_monitor_enabled and running is not True:
+                self._log("Não foi possível ligar o retorno da sua voz.")
+                self.chk_monitor.setChecked(False)
+
+        self._run_async(self.engine.sync_voice_monitor, _done)
+
+    def _on_monitor_volume(self, value: int) -> None:
+        self.lbl_monitor.setText(f"{value}%")
+        self.engine.set_voice_monitor_volume(value)
+        self.settings.save()
+
     def _on_sidetone_changed(self) -> None:
         vol = self.sl_sidetone.value()
         self.lbl_sidetone.setText(f"{vol}%")
@@ -1166,7 +1276,12 @@ class HeadsetMainWindow(QMainWindow):
 
     def _update_sidebar_badges(self, dsp_ok: bool, mic_ok: bool, diag: Optional[LiveDiagnostics]) -> None:
         if dsp_ok:
-            mode = "7.1 HRIR" if (self.settings.spatial_enabled and self.settings.spatial_71_binaural) else "EQ + Espacial"
+            if self.settings.studio_enabled:
+                mode = "Estúdio"
+            elif self.settings.spatial_enabled and self.settings.spatial_71_binaural:
+                mode = "7.1 HRIR"
+            else:
+                mode = "EQ + Espacial"
             self.lbl_sb_dsp.setText(f"● DSP Ativo ({mode})")
             self.lbl_sb_dsp.setObjectName("StatusPillOk")
         else:
@@ -1207,6 +1322,7 @@ class HeadsetMainWindow(QMainWindow):
 
     def _on_apply_buffer(self) -> None:
         q = int(self.combo_buffer.currentData())
+        self.settings.keep_user_choice("force_quantum")
         self.settings.buffer_quantum = q
         self.settings.buffer_applied = True
         self.settings.save()
